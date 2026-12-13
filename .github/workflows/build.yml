@@ -54,11 +54,23 @@ jobs:
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: 24
+      - name: Detect upstream pnpm version
+        id: pnpm
+        if: steps.plan.outputs.build == "true"
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(jq -er .packageManager "$RUNNER_TEMP/vencord/package.json")
+          [[ "$version" == pnpm@* ]]
+          version=${version#pnpm@}
+          version=${version%%+*}
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Using pnpm $version"
       - name: Setup pnpm matching upstream
         if: steps.plan.outputs.build == 'true'
         uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413
         with:
-          package_json_file: ${{ runner.temp }}/vencord/package.json
+          version: ${{ steps.pnpm.outputs.version }}
           run_install: false
       - name: Test and bundle GrammarForge
         if: steps.plan.outputs.build == 'true'
