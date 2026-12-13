@@ -56,7 +56,7 @@ jobs:
           node-version: 24
       - name: Detect upstream pnpm version
         id: pnpm
-        if: steps.plan.outputs.build == "true"
+        if: steps.plan.outputs.build == 'true'
         shell: bash
         run: |
           set -euo pipefail
