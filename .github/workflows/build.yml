@@ -1,0 +1,134 @@
+name: Build Vencord with GrammarForge
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17,47 * * * *'
+permissions:
+  contents: write
+concurrency:
+  group: grammarforge-release
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GF_REF: grammar-forge-v0.13.0
+    steps:
+      - name: Checkout distribution repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve sources and release identity
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch main https://github.com/Vendicated/Vencord.git "$RUNNER_TEMP/vencord"
+          git clone --depth 1 --branch "$GF_REF" https://github.com/legion-works/grammar-forge.git "$RUNNER_TEMP/grammar-forge"
+          vc=$(git -C "$RUNNER_TEMP/vencord" rev-parse HEAD)
+          gf=$(git -C "$RUNNER_TEMP/grammar-forge" rev-parse HEAD)
+          printf 'VENCORD_COMMIT=%s\nGRAMMARFORGE_REF=%s\nGRAMMARFORGE_COMMIT=%s\n' "$vc" "$GF_REF" "$gf" > sources.lock
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add sources.lock
+          if ! git diff --cached --quiet; then
+            git commit -m "Build Vencord ${vc:0:7} with GrammarForge ${gf:0:7}"
+          fi
+          sha=$(git rev-parse HEAD)
+          short=$(git rev-parse --short=7 HEAD)
+          tag="build-$sha"
+          printf 'sha=%s\nshort=%s\ntag=%s\n' "$sha" "$short" "$tag" >> "$GITHUB_OUTPUT"
+          if [[ $(gh release view "$tag" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null || true) == false ]]; then
+            echo 'build=false' >> "$GITHUB_OUTPUT"
+            echo 'Already published; nothing to do.'
+          else
+            echo 'build=true' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Setup Node
+        if: steps.plan.outputs.build == 'true'
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: 24
+      - name: Setup pnpm matching upstream
+        if: steps.plan.outputs.build == 'true'
+        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413
+        with:
+          package_json_file: ${{ runner.temp }}/vencord/package.json
+          run_install: false
+      - name: Test and bundle GrammarForge
+        if: steps.plan.outputs.build == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/grammar-forge/clients/vencord"
+          pnpm install --frozen-lockfile
+          pnpm test
+          VENCORD_REPO="$RUNNER_TEMP/vencord" pnpm sync
+          test -s "$RUNNER_TEMP/vencord/src/userplugins/grammarForge/index.ts"
+      - name: Build universal Vencord
+        if: steps.plan.outputs.build == 'true'
+        env:
+          VENCORD_REMOTE: ${{ github.repository }}
+          VENCORD_HASH: ${{ steps.plan.outputs.short }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/vencord"
+          pnpm install --frozen-lockfile
+          pnpm build --standalone
+          for file in patcher.js preload.js renderer.js renderer.css vencordDesktopMain.js vencordDesktopPreload.js vencordDesktopRenderer.js vencordDesktopRenderer.css; do
+            test -s "dist/$file"
+            if [[ "$file" == *.js ]]; then node --check "dist/$file"; fi
+          done
+          for file in renderer.js vencordDesktopRenderer.js; do
+            grep -Fq 'GrammarForge' "dist/$file"
+          done
+          for file in patcher.js vencordDesktopMain.js; do
+            grep -Fq "$VENCORD_REMOTE" "dist/$file"
+            grep -Fq "$VENCORD_HASH" "dist/$file"
+          done
+      - name: Package assets and corresponding source
+        if: steps.plan.outputs.build == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          assets="$RUNNER_TEMP/release-assets"
+          mkdir -p "$assets" "$RUNNER_TEMP/corresponding-source"/{distribution,vencord,grammar-forge}
+          cd "$RUNNER_TEMP/vencord"
+          for prefix in patcher.js preload.js renderer.js renderer.css vencordDesktopMain.js vencordDesktopPreload.js vencordDesktopRenderer.js vencordDesktopRenderer.css; do
+            cp dist/"$prefix"* "$assets/"
+          done
+          zip -q -r "$assets/Vencord-GrammarForge.zip" dist
+          git archive HEAD | tar -xf - -C "$RUNNER_TEMP/corresponding-source/vencord"
+          mkdir -p "$RUNNER_TEMP/corresponding-source/vencord/src/userplugins"
+          cp -a src/userplugins/grammarForge "$RUNNER_TEMP/corresponding-source/vencord/src/userplugins/"
+          git -C "$RUNNER_TEMP/grammar-forge" archive HEAD | tar -xf - -C "$RUNNER_TEMP/corresponding-source/grammar-forge"
+          git -C "$GITHUB_WORKSPACE" archive HEAD | tar -xf - -C "$RUNNER_TEMP/corresponding-source/distribution"
+          tar -czf "$assets/corresponding-source.tar.gz" -C "$RUNNER_TEMP" corresponding-source
+          cd "$assets"
+          sha256sum ./* > SHA256SUMS.txt
+      - name: Publish completed release
+        if: steps.plan.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_SHA: ${{ steps.plan.outputs.sha }}
+          BUILD_SHORT: ${{ steps.plan.outputs.short }}
+          BUILD_TAG: ${{ steps.plan.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # No credentials are embedded in the resulting client.
+          gh auth setup-git
+          git push "https://github.com/$GITHUB_REPOSITORY.git" HEAD:main
+          if ! gh release view "$BUILD_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$BUILD_TAG" -R "$GITHUB_REPOSITORY" --target "$BUILD_SHA" --title "GrammarForge Build $BUILD_SHORT" --draft --notes-file sources.lock
+          fi
+          # A previous interrupted run may have left a draft. Never overwrite a published release.
+          test "$(gh release view "$BUILD_TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
+          gh release upload "$BUILD_TAG" -R "$GITHUB_REPOSITORY" --clobber "$RUNNER_TEMP/release-assets/"*
+          gh release edit "$BUILD_TAG" -R "$GITHUB_REPOSITORY" --draft=false --latest
