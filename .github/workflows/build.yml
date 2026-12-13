@@ -77,6 +77,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          cd "$RUNNER_TEMP/grammar-forge/clients/browser"
+          pnpm install --frozen-lockfile
+          pnpm run prepare
+          test -s .wxt/tsconfig.json
+
           cd "$RUNNER_TEMP/grammar-forge/clients/vencord"
           pnpm install --frozen-lockfile
           pnpm test
